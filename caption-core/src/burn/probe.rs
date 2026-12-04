@@ -30,7 +30,7 @@ pub fn probe_video(input: &Path, ffmpeg_path: &Path) -> Result<VideoInfo, Captio
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=width,height,r_frame_rate",
+                "stream=width,height,r_frame_rate:stream_side_data=rotation",
                 "-of",
                 "csv=p=0",
                 &input.to_string_lossy(),
@@ -56,7 +56,18 @@ pub fn probe_video(input: &Path, ffmpeg_path: &Path) -> Result<VideoInfo, Captio
     parse_ffmpeg_stderr(&stderr)
 }
 
-// Expected format: `width,height,r_frame_rate` e.g. `1080,1920,30/1`
+// FFmpeg autorotates on decode, so the burn pipeline must size its overlay to the
+// displayed frame, not the coded one.
+fn display_dims(width: u32, height: u32, rotation: f64) -> (u32, u32) {
+    let quarter_turns = (rotation / 90.0).round() as i64;
+    if quarter_turns.rem_euclid(2) == 1 {
+        (height, width)
+    } else {
+        (width, height)
+    }
+}
+
+// Expected format: `width,height,r_frame_rate[,rotation]` e.g. `1920,1080,30/1,-90`
 pub fn parse_ffprobe_csv(csv: &str) -> Result<VideoInfo, CaptionError> {
     let line = csv.lines().find(|l| !l.trim().is_empty()).unwrap_or(csv);
 
@@ -78,6 +89,14 @@ pub fn parse_ffprobe_csv(csv: &str) -> Result<VideoInfo, CaptionError> {
     })?;
 
     let fps = parse_frame_rate(parts[2].trim())?;
+
+    let rotation = match parts.get(3).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(r) => r.parse::<f64>().map_err(|_| {
+            CaptionError::VideoProbeError(format!("Invalid rotation in ffprobe CSV: {:?}", r))
+        })?,
+        None => 0.0,
+    };
+    let (width, height) = display_dims(width, height, rotation);
 
     Ok(VideoInfo { width, height, fps })
 }
@@ -105,8 +124,20 @@ pub fn parse_frame_rate(s: &str) -> Result<f64, CaptionError> {
     }
 }
 
+// Reads `rotation of -90.00 degrees` from the side-data lines that follow a stream line.
+fn stream_rotation<'a>(following: impl Iterator<Item = &'a str>) -> f64 {
+    following
+        .take_while(|l| !l.contains("Stream #"))
+        .find_map(|l| {
+            let rest = l.split_once("rotation of")?.1;
+            rest.split_whitespace().next()?.parse::<f64>().ok()
+        })
+        .unwrap_or(0.0)
+}
+
 pub fn parse_ffmpeg_stderr(stderr: &str) -> Result<VideoInfo, CaptionError> {
-    for line in stderr.lines() {
+    let lines: Vec<&str> = stderr.lines().collect();
+    for (idx, &line) in lines.iter().enumerate() {
         if !line.contains("Video:") {
             continue;
         }
@@ -145,6 +176,9 @@ pub fn parse_ffmpeg_stderr(stderr: &str) -> Result<VideoInfo, CaptionError> {
             Some(f) => f,
             None => continue,
         };
+
+        let rotation = stream_rotation(lines[idx + 1..].iter().copied());
+        let (width, height) = display_dims(width, height, rotation);
 
         return Ok(VideoInfo { width, height, fps });
     }
@@ -245,5 +279,82 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'test.mp4':
         assert_eq!(info.width, 1920);
         assert_eq!(info.height, 1080);
         assert_eq!(info.fps, 29.97);
+    }
+
+    // ── rotation ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn display_dims_swaps_on_quarter_turns() {
+        for r in [90.0, -90.0, 270.0, -270.0, 89.99] {
+            assert_eq!(display_dims(1920, 1080, r), (1080, 1920), "rotation {r}");
+        }
+    }
+
+    #[test]
+    fn display_dims_keeps_on_half_turns() {
+        for r in [0.0, 180.0, -180.0, 360.0] {
+            assert_eq!(display_dims(1920, 1080, r), (1920, 1080), "rotation {r}");
+        }
+    }
+
+    #[test]
+    fn parse_ffprobe_csv_rotated_swaps_dims() {
+        let info = parse_ffprobe_csv("1920,1080,30/1,-90").unwrap();
+        assert_eq!((info.width, info.height), (1080, 1920));
+        assert_eq!(info.fps, 30.0);
+    }
+
+    #[test]
+    fn parse_ffprobe_csv_upside_down_keeps_dims() {
+        let info = parse_ffprobe_csv("1920,1080,30/1,180").unwrap();
+        assert_eq!((info.width, info.height), (1920, 1080));
+    }
+
+    #[test]
+    fn parse_ffprobe_csv_empty_rotation_field_is_unrotated() {
+        let info = parse_ffprobe_csv("1920,1080,30/1,").unwrap();
+        assert_eq!((info.width, info.height), (1920, 1080));
+    }
+
+    #[test]
+    fn parse_ffprobe_csv_invalid_rotation_errors() {
+        let err = parse_ffprobe_csv("1920,1080,30/1,abc").unwrap_err();
+        assert!(err.to_string().contains("Invalid rotation"));
+    }
+
+    #[test]
+    fn parse_ffmpeg_stderr_rotated_swaps_dims() {
+        let stderr = r#"Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'IMG_5200.mp4':
+  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(tv, bt709, progressive), 1920x1080, 4543 kb/s, 28.93 fps, 30 tbr, 15360 tbn (default)
+    Metadata:
+      handler_name    : Core Media Video
+    Side data:
+      Display Matrix: rotation of -90.00 degrees
+  Stream #0:1[0x2](und): Audio: aac (LC), 48000 Hz, stereo, fltp, 194 kb/s (default)
+"#;
+        let info = parse_ffmpeg_stderr(stderr).unwrap();
+        assert_eq!((info.width, info.height), (1080, 1920));
+        assert_eq!(info.fps, 28.93);
+    }
+
+    #[test]
+    fn parse_ffmpeg_stderr_older_displaymatrix_format() {
+        let stderr = r#"  Stream #0:0(und): Video: h264 (High), yuv420p, 1920x1080, 4900 kb/s, 30 fps, 30 tbr, 90k tbn
+    Side data:
+      displaymatrix: rotation of 90.00 degrees
+"#;
+        let info = parse_ffmpeg_stderr(stderr).unwrap();
+        assert_eq!((info.width, info.height), (1080, 1920));
+    }
+
+    #[test]
+    fn parse_ffmpeg_stderr_ignores_rotation_of_later_stream() {
+        let stderr = r#"  Stream #0:0(und): Video: h264, yuv420p, 1920x1080, 4900 kb/s, 30 fps, 30 tbr, 90k tbn
+  Stream #0:1(und): Video: mjpeg, yuvj420p, 320x240, 90k tbr, 90k tbn
+    Side data:
+      Display Matrix: rotation of -90.00 degrees
+"#;
+        let info = parse_ffmpeg_stderr(stderr).unwrap();
+        assert_eq!((info.width, info.height), (1920, 1080));
     }
 }
